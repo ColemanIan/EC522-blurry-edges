@@ -1,3 +1,8 @@
+"""
+This script is for testing the complete Blurry-Edges model (local and global stages)
+on standard-resolution test images. It processes each image, generates a depth map
+and other visualizations, and evaluates the depth accuracy against ground truth.
+"""
 import numpy as np
 import os
 import cv2
@@ -10,17 +15,36 @@ from models import LocalStage, GlobalStage, DepthCompletion
 from utils import get_args, DepthEtas, PostProcessGlobalBase, Visualizer, eval_depth
 
 class PostProcess(PostProcessGlobalBase):
+    """
+    Handles the post-processing of the model's output to reconstruct images,
+    depth maps, and boundaries. This class is tailored for the final evaluation phase.
+    """
     def __init__(self, args, depthCal, device):
+        """
+        Initializes the PostProcess class for testing.
+
+        Args:
+            args: Command-line arguments, including evaluation-specific ones like 'densify'.
+            depthCal (DepthEtas): Object for depth-to-blur conversions.
+            device: The torch device to use.
+        """
         super().__init__(args, device)
         self.depthCal = depthCal
+        # rho_prime is an optical parameter for simulating digital refocusing.
         self.rho_prime = args.rho_prime
+        # densify specifies an optional method to fill in the sparse depth map.
         self.densify = args.densify
     
     def get_colors(self, wedges, img_patches, colors_only):
+        """
+        Estimates foreground/background colors via least-squares, same as in training.
+        """
         if colors_only:
+            # Reshape for local stage output
             A = wedges.permute(0,4,5,2,3,1).reshape(self.batch_size * 2, self.H_patches, self.W_patches, -1, 3)
             y = img_patches.permute(0,4,5,2,3,1).reshape(self.batch_size * 2, self.H_patches, self.W_patches, -1, 3)
         else:
+            # Reshape for global stage output
             A = wedges.permute(0,5,6,1,3,4,2).reshape(self.batch_size, self.H_patches, self.W_patches, -1, 3)
             y = img_patches.permute(0,5,6,1,3,4,2).reshape(self.batch_size, self.H_patches, self.W_patches, -1, 3)
         A_t = A.permute(0,1,2,4,3)
@@ -28,11 +52,17 @@ class PostProcess(PostProcessGlobalBase):
         return colors
 
     def get_patches(self, xy_angles, etas, colors_only):
+        """
+        Reconstructs patches and depth maps from the model's parameter estimates.
+        This is the core of the post-processing pipeline.
+        """
         dists = self.params2dists(xy_angles)
         if colors_only:
+            # Local stage: only colors are needed as input for the global stage.
             wedges = self.dists2indicators(dists, etas)
             colors = self.get_colors(wedges, self.img_patches, colors_only)
         else:
+            # Global stage: full reconstruction of patches, depth, etc.
             wedges1 = self.dists2indicators(dists, etas[:,:2,:,:])
             wedges2 = self.dists2indicators(dists, etas[:,2:,:,:])
             wedges = torch.cat([wedges1.unsqueeze(1), wedges2.unsqueeze(1)], dim=1)
@@ -41,9 +71,14 @@ class PostProcess(PostProcessGlobalBase):
             patches2 = (wedges2.unsqueeze(1) * colors.unsqueeze(-3).unsqueeze(-3)).sum(dim=2)
             patches = torch.cat([patches1.unsqueeze(1), patches2.unsqueeze(1)], dim=1)
 
+            # Convert blur parameters (etas) to depth values.
             depth_1 = self.depthCal.etas2depth(etas[:,0,:,:], etas[:,2,:,:])
             depth_2 = self.depthCal.etas2depth(etas[:,1,:,:], etas[:,3,:,:])
         
+            # --- Depth Mask Creation ---
+            # The method for creating the depth mask can vary.
+            # 'w' mode uses a hard threshold on the distance, which can be less robust.
+            # The default uses a normalized Gaussian, creating a soft assignment near the boundary.
             if self.densify == 'w':
                 depth_mask = (dists[:,0,...] > 0).to(torch.int32)
                 depth_mask_temp = (dists[:,1,...] > 0).to(torch.int32) * 2
@@ -53,16 +88,21 @@ class PostProcess(PostProcessGlobalBase):
                 depth_mask_temp = (self.normalized_gaussian(dists[:,1,...]) > 0.5).to(torch.int32) * 2
                 depth_mask = torch.where((depth_mask_temp == 2) | (dists[:,1,...] >= 0), depth_mask_temp, depth_mask)
             
+            # Create the patch-wise depth map using the mask.
             depth_map = torch.where(depth_mask == 1, depth_1.unsqueeze(1).unsqueeze(1), \
                                     torch.where(depth_mask == 2, depth_2.unsqueeze(1).unsqueeze(1), depth_mask))
 
+            # --- Boundary and Special Patch Rendering ---
+            # Estimate the boundary location within the patch.
             dists_B = torch.where(dists[:,1,...] >= 0, dists[:,1,...], \
                                   torch.where(torch.abs(dists[:,0,...])<torch.abs(dists[:,1,...]), torch.abs(dists[:,0,...]), torch.abs(dists[:,1,...])))
             local_boundaries = self.normalized_gaussian(dists_B)
             
+            # Render "sharpened" patches (minimal blur) for visualization.
             wedges_shpd = self.dists2indicators(dists, torch.ones_like(etas[:,:2,:,:])*1e-4)
             patches_shpd = (wedges_shpd.unsqueeze(1) * colors.unsqueeze(-3).unsqueeze(-3)).sum(dim=2)
 
+            # Render "refocused" patches to simulate a different focus setting.
             sigmas_refoc_1_all = self.depthCal.depth2sigma(depth_1, self.rho_prime)
             sigmas_refoc_2_all = self.depthCal.depth2sigma(depth_2, self.rho_prime)
             sigmas_refoc_1 = torch.where((depth_mask == 1).sum(dim=(1,2)) > 0, sigmas_refoc_1_all, \
@@ -79,33 +119,50 @@ class PostProcess(PostProcessGlobalBase):
             return patches, patches_shpd, patches_refoc, local_boundaries.unsqueeze(1), depth_map, depth_mask
 
     def forward(self, est, ny_pat, colors_only=True):
+        """
+        Forward pass for the post-processing module.
+        Orchestrates the parameter processing and reconstruction.
+        """
         if colors_only:
+            # Local stage processing
             est = est.permute(0,2,1).view(self.batch_size*2, 10, self.H_patches, self.W_patches)
             self.img_patches = ny_pat
         else:
+            # Global stage processing
             est = est.permute(0,2,1).view(self.batch_size, 12, self.H_patches, self.W_patches)
             self.img_patches = ny_pat.unsqueeze(0)
+        
         xy_angles = est[:,:8,:,:]
         etas = self.params2etas(est[:,8:,:,:])
+        
         if colors_only:
             colors = self.get_patches(xy_angles, etas, colors_only)
             return colors
         else:
+            # Reconstruct all components from the refined global parameters.
             patches, patches_shpd, patches_refoc, local_boundaries, depth_map, depth_mask = self.get_patches(xy_angles, etas, colors_only)
+            
+            # Stitch the local patches into full-resolution global images.
             global_image = self.local2global_color(patches)
             global_image_shpd = self.local2global_color(patches_shpd, pair=False)
             global_image_refoc = self.local2global_color(patches_refoc, pair=False)
             global_bndry = self.local2global_bndry(local_boundaries)
             global_depth_map, confidence_map = self.local2global_depth(depth_map, depth_mask)
+            
             return global_image.detach().cpu().numpy(), global_image_shpd.detach().cpu().numpy(), global_image_refoc.detach().cpu().numpy(), global_bndry.detach().cpu().numpy(), global_depth_map.detach().cpu().numpy(), confidence_map.detach().cpu().numpy()
 
 def depth_estimator(args, local_module, global_module, densify_pp_module, helper, visualizer, datasetloader):
+    """
+    Main function for estimating depth from a test dataset.
+    It runs the full pipeline: local stage -> global stage -> post-processing -> evaluation.
+    """
     total_delta1, total_delta2, total_delta3, total_RMSE, total_AbsRel = 0, 0, 0, 0, 0
     total_running_time = 0
 
     if not os.path.exists(f'{args.log_path}/visualizations/'):
         os.makedirs(f'{args.log_path}/visualizations/')
 
+    # Set a confidence threshold for filtering the final depth map.
     if args.densify == 'w':
         depth_thres = 0.0
     else:
@@ -116,35 +173,54 @@ def depth_estimator(args, local_module, global_module, densify_pp_module, helper
             print(f'Image pair #{j}:')
             start_time = time.time()
 
+            # --- Local Stage ---
+            # 1. Extract patches from the input image pair.
             t_img = img_ny.flatten(0,1).permute(0,3,1,2)
             img_patches = nn.Unfold(args.R, stride=args.stride)(t_img).view(2, 3, args.R, args.R, helper.H_patches, helper.W_patches)
             vec = img_patches.permute(0,4,5,1,2,3).reshape(2 * helper.H_patches * helper.W_patches, 3, args.R, args.R)
+            
+            # 2. Get initial parameter estimates from the local model.
             params_est = local_module(vec.to(torch.float32))
             params = params_est.view(2, helper.H_patches, helper.W_patches, 10).flatten(start_dim=1,end_dim=2).detach()
-            xy = params[:, :, :4]
-            angles = torch.remainder(params[:, :, 4:8], 2 * torch.pi)
-            etas_coef = params[:, :, 8:]
+            
+            # 3. Estimate initial colors, which are used as features for the global stage.
+            xy = params[..., :4]
+            angles = torch.remainder(params[..., 4:8], 2 * torch.pi)
+            etas_coef = params[..., 8:]
             params = torch.cat([xy, angles, etas_coef], dim=2)
             colors = helper(params, img_patches, colors_only=True).flatten(start_dim=3,end_dim=4).flatten(start_dim=1,end_dim=2).permute(0,2,1)
+            
+            # --- Global Stage ---
+            # 4. Prepare input for the global transformer: concatenate normalized geometric, blur, and color parameters.
             pm = torch.cat([xy / 3, \
                             (angles - torch.pi) / torch.pi, \
                             etas_coef - 0.5, \
                             (colors - 0.5) * 2], dim=2).unsqueeze(0).permute(0,2,1,3).flatten(2,3)
 
+            # 5. Get refined parameters from the global model.
             params = global_module(pm)
+            
+            # 6. Denormalize the refined parameters.
             xy = params[:, :, :4] * 3
             angles = torch.remainder((params[:, :, 4:8] + 1) * torch.pi, 2 * torch.pi)
             etas_coef = params[:, :, 8:] + 0.5
             est = torch.cat([xy, angles, etas_coef], dim=2)
 
+            # --- Post-processing and Evaluation ---
+            # 7. Reconstruct final images, depth map, and other outputs.
             col_est, col_shpd, col_refoc, bndry_est, global_depth_map, confidence_map = helper(est, img_patches, colors_only=False)
+            
+            # 8. Optionally, densify the sparse depth map using a separate U-Net model.
             if args.densify == 'pp':
                 depth_map = densify_pp_module(torch.from_numpy(global_depth_map).to(helper.device).unsqueeze(1)).squeeze(1).detach().cpu().numpy()
             else:
+                # Otherwise, simply filter the depth map by the confidence threshold.
                 depth_map = np.where(confidence_map > depth_thres, global_depth_map, np.zeros_like(global_depth_map))
+            
             running_time = time.time() - start_time
             total_running_time += running_time
 
+            # 9. Evaluate the final depth map against the ground truth.
             error_mask = depth_map>0.0
             delta1, delta2, delta3, RMSE, AbsRel = eval_depth(depth_map, gt_depth.detach().cpu().numpy(), error_mask, crop=args.crop)
             total_delta1 += delta1
@@ -154,6 +230,7 @@ def depth_estimator(args, local_module, global_module, densify_pp_module, helper
             total_AbsRel += AbsRel
             print(f'--- Error metrics: delta1 ={delta1: .3f}, delta2 ={delta2: .3f}, delta3 ={delta3: .3f}, RMSE ={RMSE: .3f} cm, AbsRel ={AbsRel: .3f} cm')
 
+            # 10. Visualize and save the results.
             result_plot = visualizer.visualize(img_ny.detach().cpu().numpy()[0,0,:,:,:],
                                                img_ny.detach().cpu().numpy()[0,1,:,:,:],
                                                col_est[0,0,:,:,:].transpose(1, 2, 0),
@@ -167,6 +244,7 @@ def depth_estimator(args, local_module, global_module, densify_pp_module, helper
             cv2.imwrite(f'{args.log_path}/visualizations/{j}.png', result_plot)
             print(f'--- Running time:{running_time: .3f} s')
 
+        # --- Final Report ---
         n_sample = len(datasetloader)
         print(f'\nAverage running time:{total_running_time/n_sample: .3f} s')
         print(f'Average metrics for whole dataset: delta1 ={total_delta1/n_sample: .3f}, delta2 ={total_delta2/n_sample: .3f}, delta3 ={total_delta3/n_sample: .3f}, RMSE ={total_RMSE/n_sample: .3f} cm, AbsRel ={total_AbsRel/n_sample: .3f} cm')
@@ -176,27 +254,34 @@ if __name__ == "__main__":
 
     device = torch.device(args.cuda)
 
+    # --- Load Dataset ---
     dataset_test = TestDataset(device, data_path=args.data_path)
     test_loader = DataLoader(dataset_test, batch_size=args.batch_size, shuffle=False)
 
+    # --- Load Models ---
+    # Load Local Stage model
     local_module = LocalStage().to(device)
-    local_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_local_stage.pth')) # change the path to your local stage weights
+    local_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_local_stage.pth'))
     local_module.eval()
     
+    # Load Global Stage model
     global_module = GlobalStage(in_parameter_size=38, out_parameter_size=12, device=device).to(device)
+    # A different global model might be used if the 'w' densification method was chosen during training.
     if args.densify == 'w':
-        global_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_global_stage_w.pth')) # change the path to your global stage weights
+        global_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_global_stage_w.pth'))
     else:
-        global_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_global_stage.pth')) # change the path to your global stage weights
+        global_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_global_stage.pth'))
     global_module.eval()
 
+    # Optionally, load the depth completion U-Net model.
     if args.densify == 'pp':
         densify_pp_module = DepthCompletion().to(device)
-        densify_pp_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_depth_completion_pp.pth')) # change the path to your global stage weights
+        densify_pp_module.load_state_dict(torch.load(f'{args.model_path}/pretrained_depth_completion_pp.pth'))
         densify_pp_module.eval()
     else:
         densify_pp_module = None
 
+    # --- Initialize Helpers ---
     depthCal = DepthEtas(args, device)
     helper = PostProcess(args, depthCal, device)
     visualizer = Visualizer(args.rho_prime)
